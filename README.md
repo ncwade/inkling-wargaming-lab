@@ -128,3 +128,17 @@ python3 scripts/upload_to_hf.py \
   --lora-dir ~/inkling-train/outputs/pilot/sft/adapter \
   --model-card model-card/README.md
 ```
+
+---
+
+## Reports
+
+| Report | Scope & Outcome |
+| :--- | :--- |
+| [Customization Plan](reports/inkling-customization-plan.md) | Phase 0–3 customization, QLoRA, and DFlash2 serving roadmap. |
+| [Model Role Comparison](reports/model-role-comparison.md) | Local `inkling-2-mini` vs. Gemini / Gemma Aperture baseline comparison. |
+| [Phase 0 Gate A Results](reports/phase0-gate-a-results.md) | Pre-training harness fixes & Gate A baseline. |
+| [Phase 1 SFT Gate B Results](reports/phase1-sft-gate-b-results.md) | Promoted `sft1ep` (`Q4_K_M-UD` + `DFlash2`): `12/12` + `23/23` frozen, `11/11` Gate A+B, live DXVK co-residency. |
+| [Phase 2 `dpo-attn` Ablation](reports/phase2-dpo-attn-ablation-results.md) | Attention-only DPO mechanics (`0.0` MoE drift, `p50=0.709` DFlash2). |
+| [Phase 2 v2 Blended DPO](reports/phase2-dpo-attn-v2-results.md) | Blended same-prompt + pilot `dpo-attn-v2` evaluation (held vs. `sft1ep`). |
+| [`sft1ep` Post-Fix Eval & Full Blind Campaigns (2026-12-07)](reports/sft1ep-full-blind-campaigns-20261207.md) | Post-fix (`7a50021`) Gate A+B (`11/11`) & HoS `draft_orders` (`3/3`), plus blind multi-scenario campaigns across *Hunt for Belgrano*, *Carriers At War* (`25/25` cycles), *Battle of the Bulge* (`20/20` turns), and *Battle of Anzio* (`10/10` turns). |

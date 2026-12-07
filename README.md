@@ -2,6 +2,8 @@
 
 Training, quantization, serving, and evaluation toolkit for customizing [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (`26.4B` total / `~5B` effective active MoE) as a fog-of-war-strict military staff model for the [**Wargaming**](https://github.com/ncwade/Wargaming) evidence harness.
 
+- **Published Weights (Hugging Face):** [**`ncwade/Inkling-2-Mini-Wargaming`**](https://huggingface.co/ncwade/Inkling-2-Mini-Wargaming) (`Inkling-2-Mini-Pilot-SFT-Q4_K_M-UD.gguf` + PEFT `adapter/`)
+
 ## Repository Layout
 
 | Directory | Purpose |

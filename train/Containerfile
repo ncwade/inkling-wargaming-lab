@@ -1,0 +1,30 @@
+# ROCm 7.2.4 + Unsloth training/merge container for Inkling-2-Mini on AMD Strix Halo (gfx1151).
+# Keeps the base image's ROCm PyTorch/Triton wheels intact (torch==2.10.0+rocm7.2.4.lw.git3d3aa833,
+# triton==3.6.0+rocm7.2.4.git4ed88892) while pinning transformers==5.24.1 (which adds inkling2_loop)
+# and the exact Unsloth/TRL/PEFT stack verified on AMD Strix Halo (gfx1151).
+FROM docker.io/rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_2.10.0_ORT_1.23.2
+
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
+RUN python3 -m pip install --no-cache-dir --upgrade-strategy only-if-needed \
+      transformers==5.24.1 \
+      tokenizers==0.23.3 \
+      peft==0.22.0 \
+      trl==1.19.0 \
+      datasets==5.2.0 \
+      accelerate==1.14.0 \
+      bitsandbytes==0.50.2 \
+      safetensors==0.8.0 \
+      einops==0.8.2 \
+      pydantic==2.14.4 \
+      json5==0.17.3 \
+      nest-asyncio==1.6.0 \
+      structlog==26.1.0 \
+      sentencepiece \
+      hf_transfer \
+      tyro \
+      msgspec && \
+    python3 -m pip install --no-cache-dir --no-deps \
+      unsloth==2026.11.12 \
+      unsloth_zoo==2026.11.12 \
+      cut-cross-entropy==25.1.1

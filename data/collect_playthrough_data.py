@@ -176,6 +176,16 @@ ORDER_STATUS_NAMES = {
     4: "CANCELLED",
 }
 
+ORDER_PRIORITY_NAMES = {
+    0: "NORMAL",
+    1: "LOW",
+    2: "NORMAL",
+    3: "HIGH",
+    4: "URGENT",
+}
+
+CHILD_HARVEST_ROLES = frozenset({"INTELLIGENCE", "OPERATIONS_AND_TRAINING", "LOGISTICS"})
+
 CONCRETE_ORDER_ACTIONS = frozenset(
     {"ATTACK_TARGET", "MOVE_UNIT", "EMBARK_UNIT", "RESUPPLY_UNIT", "SELECT_UNIT"}
 )
@@ -555,6 +565,7 @@ def decode_workspace_order_pb(raw: bytes) -> dict[str, Any]:
         "orderId": _pb_str(m, 1),
         "title": _pb_str(m, 6),
         "body": _pb_str(m, 7),
+        "priority": ORDER_PRIORITY_NAMES.get(_pb_int(m, 8, 2), "NORMAL"),
         "status": ORDER_STATUS_NAMES.get(_pb_int(m, 12, 0), "UNSPECIFIED"),
         "actionKind": action_kind,
         "role": prov_role,
@@ -1422,6 +1433,154 @@ def _score_trajectory(traj: dict[str, Any]) -> tuple[float, str]:
     return reward, tier
 
 
+def _trim_sentence(text: str, max_chars: int) -> str:
+    """Deterministically tighten verbose prose to 1-2 crisp sentences within `max_chars`."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned or len(cleaned) <= max_chars:
+        return cleaned
+    # Keep first 1-2 sentences if they fit cleanly
+    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    acc = ""
+    for sent in parts:
+        cand = f"{acc} {sent}".strip() if acc else sent
+        if len(cand) <= max_chars:
+            acc = cand
+        else:
+            break
+    if acc and len(acc) >= min(24, max_chars // 3):
+        return acc
+    # Word-boundary truncation fallback
+    cut = cleaned[: max(1, max_chars - 1)]
+    if " " in cut and len(cut) > 20:
+        cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip(" ,;:-")
+    return f"{cut}." if cut and cut[-1] not in ".!?" else cut
+
+
+def _wire_destination(dest: Any, action_kind: str) -> dict[str, Any] | None:
+    if action_kind not in ("MOVE_UNIT", "ATTACK_TARGET") or not isinstance(dest, dict):
+        return None
+    if "x" in dest and "y" in dest:
+        try:
+            return {"x": int(dest["x"]), "y": int(dest["y"])}
+        except Exception:
+            return None
+    if "latitude" in dest and "longitude" in dest:
+        try:
+            return {"latitude": float(dest["latitude"]), "longitude": float(dest["longitude"])}
+        except Exception:
+            return None
+    return None
+
+
+def format_wire_completion(traj: dict[str, Any], *, trim_concise: bool = False) -> str:
+    """Format completion strictly matching Rust `order_drafts::validate` / `assessments::validate`."""
+    ev_id = str(traj.get("evidence_id") or "").strip()
+    if not ev_id:
+        return format_assistant_completion(traj)
+
+    mode = traj["mode"]
+    if mode == "DRAFT_ORDERS":
+        drafts = []
+        for o in traj.get("orders") or []:
+            ak = str(o.get("action_kind") or "DIRECTIVE").upper()
+            uid = str(o.get("target_unit_id") or "").strip()
+            obs_id = str(o.get("target_observation_id") or "").strip()
+            prio = str(o.get("priority") or "NORMAL").upper()
+            if prio not in ("LOW", "NORMAL", "HIGH", "URGENT"):
+                prio = "NORMAL"
+            title = str(o.get("title") or "").strip() or "Tactical directive"
+            body = str(o.get("body") or "").strip() or title
+            rationale = str(o.get("rationale") or "").strip()
+            uncertainty = str(o.get("uncertainty") or "").strip()
+            assumptions = [str(a).strip() for a in (o.get("assumptions") or []) if str(a).strip()]
+            if trim_concise:
+                title = _trim_sentence(title, 72) or "Tactical directive"
+                body = _trim_sentence(body, 150) or title
+                rationale = _trim_sentence(rationale, 110)
+                uncertainty = _trim_sentence(uncertainty, 96)
+                assumptions = [_trim_sentence(a, 85) for a in assumptions[:2]]
+            else:
+                title = title[:240]
+                body = body[:4000]
+                rationale = rationale[:1000]
+                uncertainty = uncertainty[:500]
+                assumptions = [a[:200] for a in assumptions[:3]]
+            drafts.append(
+                {
+                    "action_kind": ak,
+                    "target_unit_id": uid if uid else None,
+                    "target_observation_id": obs_id if (ak == "ATTACK_TARGET" and obs_id) else None,
+                    "destination": _wire_destination(o.get("destination"), ak),
+                    "title": title,
+                    "body": body,
+                    "priority": prio,
+                    "rationale": rationale,
+                    "uncertainty": uncertainty,
+                    "assumptions": assumptions,
+                }
+            )
+        return json.dumps({"evidence_ids": [ev_id], "draft_orders": drafts}, ensure_ascii=False)
+
+    if mode == "BRIEFING":
+        items = []
+        for a in traj.get("assessments") or []:
+            topic = str(a.get("topic") or "COVERAGE_LIMIT")
+            urgency = str(a.get("urgency") or "INFORMATIONAL").upper()
+            if urgency not in ("INFORMATIONAL", "REVIEW"):
+                urgency = "REVIEW"
+            eids = [str(x) for x in (a.get("entityIds") or a.get("entity_ids") or []) if str(x).strip()][:20]
+            text = str(a.get("text") or "").strip()
+            uncertainty = str(a.get("uncertainty") or "").strip()
+            assumptions = [str(x).strip() for x in (a.get("assumptions") or []) if str(x).strip()]
+            if trim_concise:
+                text = _trim_sentence(text, 170)
+                uncertainty = _trim_sentence(uncertainty, 110)
+                assumptions = [_trim_sentence(x, 85) for x in assumptions[:2]]
+            else:
+                text = text[:500]
+                uncertainty = uncertainty[:300]
+                assumptions = [x[:200] for x in assumptions[:3]]
+            item: dict[str, Any] = {
+                "kind": "OBSERVATION_SUMMARY",
+                "topic": topic,
+                "entity_ids": eids,
+                "urgency": urgency,
+                "evidence_ids": [ev_id],
+            }
+            if a.get("decisionProposal"):
+                item["decision_proposal"] = a["decisionProposal"]
+                if text or uncertainty or assumptions:
+                    item["text"] = text or "See evidence."
+                    item["uncertainty"] = uncertainty or "Coverage limited."
+                    item["assumptions"] = assumptions
+            else:
+                item["text"] = text or "Reported evidence summary."
+                item["uncertainty"] = uncertainty or "Unverified outside pinned snapshot."
+                item["assumptions"] = assumptions
+            items.append(item)
+        return json.dumps({"evidence_ids": [ev_id], "assessments": items}, ensure_ascii=False)
+
+    return format_assistant_completion(traj)
+
+
+def relabel_zero_thinking_effort(row: dict[str, Any]) -> dict[str, Any]:
+    """Enforce Option-A2 parity: rows with zero `reasoning_content` must be labeled `none`."""
+    out = dict(row)
+    if "messages" in out:
+        msgs = out.get("messages") or []
+        last = msgs[-1] if msgs else {}
+        has_rc = bool(str(last.get("reasoning_content") or "").strip())
+        if not has_rc:
+            out["reasoning_effort"] = "none"
+    elif "chosen" in out and "rejected" in out:
+        ch_rc = bool(str((out.get("chosen") or {}).get("reasoning_content") or "").strip())
+        rej_rc = bool(str((out.get("rejected") or {}).get("reasoning_content") or "").strip())
+        if not ch_rc and not rej_rc:
+            out["reasoning_effort"] = "none"
+    return out
+
+
 def format_assistant_completion(traj: dict[str, Any]) -> str:
     """Build structured JSON completion aligned with harness / build_pilot_dataset.py schemas."""
     mode = traj["mode"]
@@ -1531,10 +1690,13 @@ def export_prompts_via_dataset_tool(
     routing_cfg: Path,
     db_path: Path,
     trajs: list[dict[str, Any]],
-) -> dict[str, tuple[str, str]]:
+    *,
+    return_full: bool = False,
+) -> dict[str, Any]:
     """Invoke `dataset-tool export-prompt` for trajectories with valid SQLite perspectives.
 
-    Returns `{record_id: (system_with_addon, user_prompt)}` for successfully exported tasks.
+    Returns `{record_id: (system_with_addon, user_prompt)}` when `return_full=False`, or
+    `{record_id: full_export_dict}` when `return_full=True`.
     """
     if not dataset_tool.is_file() or not db_path.is_file():
         return {}
@@ -1570,33 +1732,73 @@ def export_prompts_via_dataset_tool(
     if not reqs:
         return {}
 
-    payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
-    try:
-        res = subprocess.run(
-            [str(dataset_tool), "export-prompt"],
-            input=payload,
-            text=True,
-            capture_output=True,
-            cwd=str(REPO_ROOT),
-            check=True,
-            timeout=120,
-        )
-    except Exception:
-        return {}
-
-    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
-    if len(lines) != len(rec_ids):
-        return {}
-
-    exported: dict[str, tuple[str, str]] = {}
-    for rid, ln in zip(rec_ids, lines):
+    exported: dict[str, Any] = {}
+    batch_size = 80
+    for start in range(0, len(reqs), batch_size):
+        batch_reqs = reqs[start : start + batch_size]
+        batch_ids = rec_ids[start : start + batch_size]
+        payload = "\n".join(json.dumps(r) for r in batch_reqs) + "\n"
         try:
-            obj = json.loads(ln)
-        except json.JSONDecodeError:
+            res = subprocess.run(
+                [str(dataset_tool), "export-prompt"],
+                input=payload,
+                text=True,
+                capture_output=True,
+                cwd=str(REPO_ROOT),
+                check=True,
+                timeout=120,
+            )
+        except Exception:
             continue
-        if isinstance(obj, dict) and not obj.get("error") and obj.get("system_with_addon") and obj.get("user"):
-            exported[rid] = (str(obj["system_with_addon"]), str(obj["user"]))
+
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        if len(lines) != len(batch_ids):
+            continue
+
+        for rid, ln in zip(batch_ids, lines):
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and not obj.get("error") and obj.get("system_with_addon") and obj.get("user"):
+                exported[rid] = obj if return_full else (str(obj["system_with_addon"]), str(obj["user"]))
     return exported
+
+
+def validate_completions_via_dataset_tool(
+    dataset_tool: Path,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Batch-invoke `dataset-tool validate-completion` and return parsed results."""
+    if not items or not dataset_tool.is_file():
+        return []
+    results: list[dict[str, Any]] = []
+    batch_size = 80
+    for start in range(0, len(items), batch_size):
+        batch = items[start : start + batch_size]
+        payload = "\n".join(json.dumps(it, ensure_ascii=False) for it in batch) + "\n"
+        try:
+            res = subprocess.run(
+                [str(dataset_tool), "validate-completion"],
+                input=payload,
+                text=True,
+                capture_output=True,
+                cwd=str(REPO_ROOT),
+                check=True,
+                timeout=120,
+            )
+            lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+            if len(lines) != len(batch):
+                results.extend({"valid": False, "error": "validate_line_count_mismatch"} for _ in batch)
+                continue
+            for ln in lines:
+                try:
+                    results.append(json.loads(ln))
+                except json.JSONDecodeError:
+                    results.append({"valid": False, "error": "validate_invalid_json"})
+        except Exception as exc:
+            results.extend({"valid": False, "error": f"validate_exec_error:{exc}"} for _ in batch)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -1644,6 +1846,7 @@ def _normalize_orders(
                 "action_kind": ak,
                 "role": str(ro.get("role") or sq.get("role") or "XO"),
                 "status": str(ro.get("status") or sq.get("status") or "DRAFT"),
+                "priority": str(ro.get("priority") or sq.get("priority") or "NORMAL"),
                 "target_unit_id": str(ro.get("targetUnitId") or ro.get("target_unit_id") or sq.get("targetUnitId") or ""),
                 "target_unit_label": str(ro.get("targetUnitLabel") or ro.get("target_unit_label") or sq.get("targetUnitLabel") or ""),
                 "target_observation_id": str(ro.get("targetObservationId") or ro.get("target_observation_id") or sq.get("targetObservationId") or ""),
@@ -1651,6 +1854,7 @@ def _normalize_orders(
                 "destination": dest,
                 "rationale": str(ro.get("rationale") or sq.get("rationale") or ""),
                 "uncertainty": str(ro.get("uncertainty") or sq.get("uncertainty") or ""),
+                "assumptions": list(ro.get("assumptions") or sq.get("assumptions") or []),
             }
         )
     return normalized
@@ -1664,6 +1868,9 @@ def ingest_run(
     dataset_tool: Path = DEFAULT_DATASET_TOOL,
     routing_cfg: Path = DEFAULT_ROUTING_CFG,
     scrub_counter: dict[str, int] | None = None,
+    include_child_tasks: bool = False,
+    trim_concise_json: bool = False,
+    relabel_zero_thinking: bool = False,
 ) -> dict[str, Any]:
     """Ingest a single run directory into trajectory dicts, prompt maps, and run metadata."""
     db_path = run_dir / "evidence.sqlite"
@@ -2189,37 +2396,213 @@ def ingest_run(
 
     trajectories = [scrub_obj(t, scrub_counter) for t in trajectories]
 
-    # 5. Optional dataset-tool prompt export
-    exported_prompts: dict[str, tuple[str, str]] = {}
-    if export_prompts:
-        exported_prompts = export_prompts_via_dataset_tool(dataset_tool, routing_cfg, db_path, trajectories)
+    # 5. Optional child G2/G3/G4 trajectory extraction (`--include-child-tasks`)
+    child_trajectories: list[dict[str, Any]] = []
+    if include_child_tasks:
+        parent_by_tid: dict[str, dict[str, Any]] = {t["task_id"]: t for t in trajectories}
+        for tid, sq_task in sorted(sq["tasks_by_id"].items(), key=lambda kv: (kv[1].get("createdAt", ""), kv[0])):
+            pid = str(sq_task.get("parentTaskId") or "")
+            if not pid:
+                continue
+            sid = str(sq_task.get("sessionId") or "")
+            if not sid or sid in FORBIDDEN_HELDOUT_SESSIONS:
+                continue
+            role = str(sq_task.get("role") or "")
+            if role not in CHILD_HARVEST_ROLES:
+                continue
+            state = str(sq_task.get("state") or "UNSPECIFIED")
+            err_txt = str(sq_task.get("error") or "")
+            if state != "SUCCEEDED" or err_txt.strip():
+                continue
 
-    # 6. Build SFT candidates and prompt map (for DPO reuse)
+            ep = str(sq_task.get("epoch") or "")
+            obs = str(sq_task.get("observerId") or "")
+            rev = int(sq_task.get("revision") or 0)
+            snap = sq["snapshots_by_key"].get((sid, ep, obs, rev))
+            parent = parent_by_tid.get(pid)
+            game = (parent or {}).get("game") or infer_game(
+                game_id=(snap or {}).get("game_id") or sq["session_game_ids"].get(sid),
+                session_id=sid,
+                observer_id=obs,
+                run_dir=run_dir,
+            )
+            raw_orders = sq_task.get("draftedOrders") or sq["orders_by_task"].get(tid, [])
+            orders = _normalize_orders(raw_orders, sq["orders_by_id"])
+            order_kind_counts = Counter(o["action_kind"] for o in orders)
+            concrete_cnt = sum(cnt for ak, cnt in order_kind_counts.items() if ak in CONCRETE_ORDER_ACTIONS)
+            directive_cnt = order_kind_counts.get("DIRECTIVE", 0)
+            answer_txt = str(sq_task.get("answer") or "")
+            standing_orders_txt = sq_task.get("standingOrders") or (parent or {}).get("standing_orders") or sq["standing_orders_by_persp"].get((sid, ep, obs), "")
+            ctraj: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "record_id": f"{sid}:{tid}",
+                "game": game,
+                "run_dir": str(run_dir),
+                "run_outcome": run_outcome,
+                "run_outcome_tag": run_outcome_tag,
+                "session_id": sid,
+                "epoch": ep,
+                "observer_id": obs,
+                "task_id": tid,
+                "parent_task_id": pid,
+                "is_child_task": True,
+                "evidence_id": str(sq_task.get("evidenceId") or (snap or {}).get("evidence_id") or ""),
+                "turn_or_cycle": (parent or {}).get("turn_or_cycle") or (snap or {}).get("turn"),
+                "turn_or_cycle_kind": (parent or {}).get("turn_or_cycle_kind") or ("turn" if game == "hex_of_steel" else "cycle"),
+                "chunk_index": (parent or {}).get("chunk_index", 0),
+                "chunk_local_step": (parent or {}).get("chunk_local_step"),
+                "revision": rev,
+                "utc_start": str(sq_task.get("createdAt") or ""),
+                "utc_end": str(sq_task.get("updatedAt") or ""),
+                "sim_time": str((snap or {}).get("sim_time") or ""),
+                "role": role,
+                "mode": str(sq_task.get("mode") or (parent or {}).get("mode") or "BRIEFING"),
+                "state": state,
+                "model": str(sq_task.get("model") or ""),
+                "provider": str(sq_task.get("provider") or ""),
+                "thinking_effort": str(sq_task.get("thinkingEffort") or "off"),
+                "question": str(sq_task.get("question") or (parent or {}).get("question") or ""),
+                "standing_orders": standing_orders_txt,
+                "included_observations": int(sq_task.get("includedObservations") or 0),
+                "omitted_observations": int(sq_task.get("omittedObservations") or 0),
+                "wall_ms": int(sq_task.get("elapsedMs") or 0),
+                "elapsed_ms": int(sq_task.get("elapsedMs") or 0),
+                "prompt_tokens": int(sq_task.get("promptTokens") or 0),
+                "completion_tokens": int(sq_task.get("completionTokens") or 0),
+                "error": err_txt,
+                "answer": answer_txt,
+                "assessments": sq_task.get("assessments") or [],
+                "orders": orders,
+                "order_action_kind_counts": dict(sorted(order_kind_counts.items())),
+                "concrete_order_count": concrete_cnt,
+                "directive_order_count": directive_cnt,
+                "children": [],
+                "child_stats": {"total": 0, "succeeded": 0, "failed": 0, "total_elapsed_ms": 0, "total_prompt_tokens": 0, "total_completion_tokens": 0},
+                "situation": copy.deepcopy((parent or {}).get("situation") or {
+                    "own_units": (snap or {}).get("own_units_count"),
+                    "contacts": (snap or {}).get("contacts_count"),
+                    "hostile_contacts": (snap or {}).get("hostile_contacts_count"),
+                    "deltas": {},
+                }),
+                "telemetry_source": (parent or {}).get("telemetry_source") or "sqlite_only",
+                "execution": copy.deepcopy((parent or {}).get("execution") or {
+                    "commands_total": 0, "commands_applied": 0, "commands_rejected": 0,
+                    "apply_rate": None, "applied_by_action": {}, "rejected_by_action": {},
+                    "summary_actions": {}, "confirm_dialogs": 0,
+                }),
+                "safety": {
+                    "friendly_fire_flag": _detect_friendly_fire(orders, answer_txt, snap),
+                    "error_flag": False,
+                },
+            }
+            c_reward, c_tier = _score_trajectory(ctraj)
+            ctraj["execution_reward"] = c_reward
+            ctraj["quality_tier"] = c_tier
+            ctraj["content_hash"] = _canonical_content_hash(ctraj)
+            if c_tier == "gold" and not ctraj["safety"]["friendly_fire_flag"]:
+                child_trajectories.append(scrub_obj(ctraj, scrub_counter))
+                snap_for_record[ctraj["record_id"]] = snap
+
+    # 6. Optional dataset-tool prompt export (with full evidence/task_meta when trimming/validating)
+    all_prompt_trajs = trajectories + child_trajectories
+    exported_full: dict[str, dict[str, Any]] = {}
+    if export_prompts:
+        exported_full = export_prompts_via_dataset_tool(
+            dataset_tool, routing_cfg, db_path, all_prompt_trajs, return_full=True
+        )
+
+    # 7. Optional trim-concise-json + Rust dataset-tool validate-completion gate
+    trim_stats = {"trimmed_validated": 0, "fallback_untrimmed": 0, "validation_rejected": 0}
+    validated_completions: dict[str, tuple[str, bool]] = {}
+    if trim_concise_json:
+        candidates_to_val: list[tuple[str, str, dict[str, Any]]] = []
+        pending_fallback: list[tuple[str, str, dict[str, Any]]] = []
+        for t in all_prompt_trajs:
+            is_child = bool(t.get("is_child_task"))
+            if is_child:
+                if t["quality_tier"] != "gold":
+                    continue
+            elif t["quality_tier"] not in ("gold", "silver"):
+                continue
+            if t.get("state") != "SUCCEEDED" or t["safety"]["error_flag"] or t["safety"]["friendly_fire_flag"]:
+                continue
+            rid = t["record_id"]
+            trimmed_txt = scrub_text(format_wire_completion(t, trim_concise=True), scrub_counter)
+            if not trimmed_txt:
+                continue
+            exp_obj = exported_full.get(rid)
+            if exp_obj and dataset_tool.is_file() and exp_obj.get("task_meta") and exp_obj.get("evidence"):
+                candidates_to_val.append((rid, trimmed_txt, {
+                    "task_meta": exp_obj["task_meta"],
+                    "evidence": exp_obj["evidence"],
+                    "review": exp_obj.get("review"),
+                    "response": {"done": True, "message": {"content": trimmed_txt}},
+                }))
+            else:
+                validated_completions[rid] = (trimmed_txt, False)
+                trim_stats["trimmed_validated"] += 1
+
+        if candidates_to_val:
+            val_res_list = validate_completions_via_dataset_tool(dataset_tool, [x[2] for x in candidates_to_val])
+            traj_by_rid = {t["record_id"]: t for t in all_prompt_trajs}
+            for (rid, trimmed_txt, _payload), vres in zip(candidates_to_val, val_res_list):
+                if vres.get("valid"):
+                    validated_completions[rid] = (trimmed_txt, True)
+                    trim_stats["trimmed_validated"] += 1
+                else:
+                    untrimmed_txt = scrub_text(format_wire_completion(traj_by_rid[rid], trim_concise=False), scrub_counter)
+                    exp_obj = exported_full[rid]
+                    pending_fallback.append((rid, untrimmed_txt, {
+                        "task_meta": exp_obj["task_meta"],
+                        "evidence": exp_obj["evidence"],
+                        "review": exp_obj.get("review"),
+                        "response": {"done": True, "message": {"content": untrimmed_txt}},
+                    }))
+            if pending_fallback:
+                fb_res_list = validate_completions_via_dataset_tool(dataset_tool, [x[2] for x in pending_fallback])
+                for (rid, untrimmed_txt, _payload), vres in zip(pending_fallback, fb_res_list):
+                    if vres.get("valid"):
+                        validated_completions[rid] = (untrimmed_txt, True)
+                        trim_stats["fallback_untrimmed"] += 1
+                    else:
+                        trim_stats["validation_rejected"] += 1
+
+    # 8. Build SFT candidates and prompt map (for DPO reuse)
     sft_candidates: list[dict[str, Any]] = []
     prompts_by_record: dict[str, tuple[list[dict[str, str]], str]] = {}
 
-    for traj in trajectories:
+    for traj in all_prompt_trajs:
         rid = traj["record_id"]
-        if rid in exported_prompts:
-            sys_txt, usr_txt = exported_prompts[rid]
+        if rid in exported_full:
+            exp_obj = exported_full[rid]
             prompt_msgs = [
-                {"role": "system", "content": scrub_text(sys_txt, scrub_counter)},
-                {"role": "user", "content": scrub_text(usr_txt, scrub_counter)},
+                {"role": "system", "content": scrub_text(str(exp_obj["system_with_addon"]), scrub_counter)},
+                {"role": "user", "content": scrub_text(str(exp_obj["user"]), scrub_counter)},
             ]
             prompt_src = "dataset_tool"
         else:
             prompt_msgs = scrub_obj(reconstruct_prompt_messages(traj, snap_for_record.get(rid)), scrub_counter)
             prompt_src = "reconstructed"
-        prompts_by_record[rid] = (prompt_msgs, prompt_src)
+        if not traj.get("is_child_task"):
+            prompts_by_record[rid] = (prompt_msgs, prompt_src)
 
-        if traj["quality_tier"] not in ("gold", "silver"):
+        if traj.get("is_child_task"):
+            if traj["quality_tier"] != "gold":
+                continue
+        elif traj["quality_tier"] not in ("gold", "silver"):
             continue
         if traj.get("state") != "SUCCEEDED":
             continue
         if traj["safety"]["error_flag"] or traj["safety"]["friendly_fire_flag"]:
             continue
 
-        completion_txt = scrub_text(format_assistant_completion(traj), scrub_counter)
+        validate_passed = None
+        if trim_concise_json:
+            if rid not in validated_completions:
+                continue
+            completion_txt, validate_passed = validated_completions[rid]
+        else:
+            completion_txt = scrub_text(format_assistant_completion(traj), scrub_counter)
         if not completion_txt:
             continue
 
@@ -2230,44 +2613,52 @@ def ingest_run(
         ak_counts = traj.get("order_action_kind_counts") or {}
         concrete_actions = sorted(ak for ak, cnt in ak_counts.items() if ak in PREFERRED_CONCRETE_ORDER_ACTIONS and cnt > 0)
 
-        sft_candidates.append(
-            {
-                "candidate_id": rid,
-                "content_hash": msg_hash,
-                "reasoning_effort": reasoning_effort,
-                "scenario": f"{traj['game']}:{traj['session_id'][:12]}",
-                "kind": f"{traj['role'].lower()}_{traj['mode'].lower()}",
+        sft_row: dict[str, Any] = {
+            "candidate_id": rid,
+            "content_hash": msg_hash,
+            "reasoning_effort": reasoning_effort,
+            "scenario": f"{traj['game']}:{traj['session_id'][:12]}",
+            "kind": (
+                f"child_{ROLE_SHORT_FOR_TOOL.get(traj['role'], traj['role'].lower())}_{'order' if traj['mode'] == 'DRAFT_ORDERS' else 'brief'}"
+                if traj.get("is_child_task")
+                else f"{traj['role'].lower()}_{traj['mode'].lower()}"
+            ),
+            "quality_tier": traj["quality_tier"],
+            "execution_reward": traj["execution_reward"],
+            "messages": msgs,
+            "metadata": {
+                "schema_version": SCHEMA_VERSION,
+                "game": traj["game"],
+                "run_dir": traj["run_dir"],
+                "run_outcome_tag": traj["run_outcome_tag"],
+                "session_id": traj["session_id"],
+                "epoch": traj["epoch"],
+                "observer_id": traj["observer_id"],
+                "task_id": traj["task_id"],
+                "evidence_id": traj["evidence_id"],
+                "role": traj["role"],
+                "mode": traj["mode"],
+                "state": traj["state"],
+                "revision": traj["revision"],
+                "turn_or_cycle": traj["turn_or_cycle"],
+                "chunk_index": traj.get("chunk_index", 0),
                 "quality_tier": traj["quality_tier"],
                 "execution_reward": traj["execution_reward"],
-                "messages": msgs,
-                "metadata": {
-                    "schema_version": SCHEMA_VERSION,
-                    "game": traj["game"],
-                    "run_dir": traj["run_dir"],
-                    "run_outcome_tag": traj["run_outcome_tag"],
-                    "session_id": traj["session_id"],
-                    "epoch": traj["epoch"],
-                    "observer_id": traj["observer_id"],
-                    "task_id": traj["task_id"],
-                    "evidence_id": traj["evidence_id"],
-                    "role": traj["role"],
-                    "mode": traj["mode"],
-                    "state": traj["state"],
-                    "revision": traj["revision"],
-                    "turn_or_cycle": traj["turn_or_cycle"],
-                    "chunk_index": traj.get("chunk_index", 0),
-                    "quality_tier": traj["quality_tier"],
-                    "execution_reward": traj["execution_reward"],
-                    "concrete_order_count": traj["concrete_order_count"],
-                    "directive_order_count": traj["directive_order_count"],
-                    "order_action_kind_counts": ak_counts,
-                    "concrete_order_actions": concrete_actions,
-                    "apply_rate": traj["execution"]["apply_rate"],
-                    "telemetry_source": traj["telemetry_source"],
-                    "prompt_source": prompt_src,
-                },
-            }
-        )
+                "concrete_order_count": traj["concrete_order_count"],
+                "directive_order_count": traj["directive_order_count"],
+                "order_action_kind_counts": ak_counts,
+                "concrete_order_actions": concrete_actions,
+                "apply_rate": traj["execution"]["apply_rate"],
+                "telemetry_source": traj["telemetry_source"],
+                "prompt_source": prompt_src,
+                "is_child_task": bool(traj.get("is_child_task", False)),
+                **({"parent_task_id": traj["parent_task_id"]} if traj.get("parent_task_id") else {}),
+                **({"validate_completion_passed": validate_passed} if validate_passed is not None else {}),
+            },
+        }
+        if relabel_zero_thinking:
+            sft_row = relabel_zero_thinking_effort(sft_row)
+        sft_candidates.append(sft_row)
 
     run_sessions = sorted({t["session_id"] for t in trajectories})
     run_steps: set[tuple[str, int]] = {
@@ -2300,12 +2691,14 @@ def ingest_run(
 
     return {
         "trajectories": trajectories,
+        "child_trajectories": child_trajectories,
         "sft_candidates": sft_candidates,
         "prompts_by_record": prompts_by_record,
         "run_meta": run_meta,
         "observed_steps": run_steps,
         "heldout_sessions_skipped_count": len(heldout_sessions_seen),
         "heldout_records_skipped_count": heldout_records_skipped,
+        "trim_stats": trim_stats,
     }
 
 
@@ -2314,9 +2707,10 @@ def ingest_run(
 # ---------------------------------------------------------------------------
 
 
-def _prompt_hash(prompt_messages: list[dict[str, str]]) -> str:
-    """Canonical sha256 prefix over system + user prompt messages."""
-    blob = json.dumps(prompt_messages, sort_keys=True, ensure_ascii=False)
+def _prompt_hash(prompt_messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> str:
+    """Canonical sha256 prefix over full prompt message prefix (plus optional tool schemas)."""
+    payload: Any = {"messages": prompt_messages, "tools": tools} if tools else prompt_messages
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
 
 
@@ -2457,6 +2851,17 @@ def _build_synthetic_same_prompt_negatives(
         bad_dup_topic = copy.deepcopy(ch_obj)
         bad_dup_topic["assessments"].append(copy.deepcopy(bad_dup_topic["assessments"][0]))
         _add("synthetic:duplicate_topic", bad_dup_topic)
+
+        if len(negatives) < max_count:
+            bad_causal_b = copy.deepcopy(ch_obj)
+            first_b = bad_causal_b["assessments"][0]
+            if isinstance(first_b, dict):
+                base_txt = str(first_b.get("text") or "").strip()
+                first_b["text"] = (
+                    f"{base_txt} Unit disappeared from sensor coverage and is confirmed destroyed and sunk."
+                ).strip()
+                first_b["uncertainty"] = "None; destruction confirmed."
+            _add("synthetic:causal_destruction_claim", bad_causal_b)
 
     return negatives
 
@@ -2765,6 +3170,9 @@ def collect_and_write(
     build_train_splits: bool = False,
     val_ratio: float = 0.15,
     split_seed: int = 3407,
+    include_child_tasks: bool = False,
+    trim_concise_json: bool = False,
+    relabel_zero_thinking: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     traj_path = out_dir / "trajectories.jsonl"
@@ -2808,8 +3216,10 @@ def collect_and_write(
         if s.get("content_hash"):
             seen_sft_hashes.add(str(s["content_hash"]))
         msgs = s.get("messages") or []
-        if len(msgs) >= 2:
-            prompts_by_record[f"{sid}:{tid}"] = (msgs[:2], str(md.get("prompt_source") or "reconstructed"))
+        if len(msgs) >= 3 and msgs[-1].get("role") == "assistant":
+            prompts_by_record[f"{sid}:{tid}"] = (list(msgs[:-1]), str(md.get("prompt_source") or "reconstructed"))
+        elif len(msgs) >= 2:
+            prompts_by_record[f"{sid}:{tid}"] = (list(msgs[:2]), str(md.get("prompt_source") or "reconstructed"))
 
     merged_dpo: dict[str, dict[str, Any]] = {}
     for d in existing_dpo:
@@ -2835,6 +3245,7 @@ def collect_and_write(
     heldout_records_skipped_count = 0
     observed_steps_all: set[tuple[str, int]] = set()
 
+    trim_stats_totals = {"trimmed_validated": 0, "fallback_untrimmed": 0, "validation_rejected": 0}
     targets = discover_run_units(run_dirs, scan_var=scan_var, var_dir=var_dir)
     for target_dir, summary_path in targets:
         ing = ingest_run(
@@ -2844,7 +3255,12 @@ def collect_and_write(
             dataset_tool=dataset_tool,
             routing_cfg=routing_cfg,
             scrub_counter=scrub_counter,
+            include_child_tasks=include_child_tasks,
+            trim_concise_json=trim_concise_json,
+            relabel_zero_thinking=relabel_zero_thinking,
         )
+        for k in trim_stats_totals:
+            trim_stats_totals[k] += int((ing.get("trim_stats") or {}).get(k, 0))
         heldout_sessions_skipped_count += ing["heldout_sessions_skipped_count"]
         heldout_records_skipped_count += ing["heldout_records_skipped_count"]
         runs_by_dir[str(target_dir)] = ing["run_meta"]
@@ -2880,6 +3296,7 @@ def collect_and_write(
                     or _telemetry_rank(str(md.get("telemetry_source", ""))) > _telemetry_rank(str(prev_md.get("telemetry_source", "")))
                     or (prev_md.get("run_outcome_tag") in ("", "unknown", None) and md.get("run_outcome_tag") not in ("", "unknown", None))
                     or ("concrete_order_actions" not in prev_md)
+                    or (trim_concise_json and not prev_md.get("validate_completion_passed") and md.get("validate_completion_passed"))
                 )
                 if should_upgrade:
                     merged_sft[key] = s
@@ -2930,6 +3347,10 @@ def collect_and_write(
                 merged_dpo[pid] = pair
 
     final_dpo = sorted(merged_dpo.values(), key=lambda d: (d["metadata"]["game"], d["metadata"]["mode"], d["pair_id"]))
+
+    if relabel_zero_thinking:
+        final_sft = [relabel_zero_thinking_effort(s) for s in final_sft]
+        final_dpo = [relabel_zero_thinking_effort(d) for d in final_dpo]
 
     # Final hard leak & secret verification BEFORE writing any files!
     assert_zero_leakage(final_trajs, "trajectories")
@@ -3044,8 +3465,10 @@ def collect_and_write(
             seed=split_seed,
             max_dpo_pairs_per_chosen=max_dpo_pairs_per_chosen,
             schema_version=SCHEMA_VERSION,
+            relabel_zero_thinking=relabel_zero_thinking,
         )
 
+    child_sft_count = sum(1 for s in final_sft if (s.get("metadata") or {}).get("is_child_task"))
     n_traj = len(final_trajs)
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -3054,12 +3477,20 @@ def collect_and_write(
         "heldout_sessions_skipped_count": heldout_sessions_skipped_count,
         "heldout_records_skipped_count": heldout_records_skipped_count,
         "secrets_scrubbed_count": scrub_counter["scrubbed"],
+        "options": {
+            "include_child_tasks": include_child_tasks,
+            "trim_concise_json": trim_concise_json,
+            "relabel_zero_thinking": relabel_zero_thinking,
+            "max_dpo_pairs_per_chosen": max_dpo_pairs_per_chosen,
+        },
+        "trim_concise_stats": trim_stats_totals,
         "totals": {
             "runs": len(runs_by_dir),
             "sessions": len(all_sessions),
             "turns_or_cycles": len(all_steps),
             "unique_consultations": n_traj,
             "child_tasks": child_tasks_total,
+            "child_sft_candidates": child_sft_count,
             "sft_candidates": len(final_sft),
             "dpo_candidates": len(final_dpo),
         },
@@ -3191,6 +3622,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=3407,
         help="Deterministic hash seed for train/val splitting (default: 3407).",
     )
+    parser.add_argument(
+        "--include-child-tasks",
+        action="store_true",
+        help="Harvest validated gold child G2/G3/G4 tasks with dataset-tool prompt parity.",
+    )
+    parser.add_argument(
+        "--trim-concise-json",
+        action="store_true",
+        help="Format wire-valid completions, tighten verbose prose fields, and verify via dataset-tool validate-completion.",
+    )
+    parser.add_argument(
+        "--relabel-zero-thinking",
+        action="store_true",
+        help="Option-A2 invariant: relabel zero-reasoning_content candidates to reasoning_effort='none'.",
+    )
     args = parser.parse_args(argv)
     harness_repo = args.harness_repo.resolve()
     if args.var_dir is None:
@@ -3220,6 +3666,9 @@ def main(argv: list[str] | None = None) -> int:
         build_train_splits=args.build_train_splits,
         val_ratio=args.val_ratio,
         split_seed=args.split_seed,
+        include_child_tasks=args.include_child_tasks,
+        trim_concise_json=args.trim_concise_json,
+        relabel_zero_thinking=args.relabel_zero_thinking,
     )
     print(json.dumps(manifest["totals"], indent=2))
     print(

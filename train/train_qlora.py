@@ -15,14 +15,21 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 
-def render_inkling_chat(tokenizer, messages: list[dict], reasoning_effort: str = "low") -> str:
-    """Render messages via Inkling-2-Mini chat_template.jinja with explicit reasoning_effort."""
-    return tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=False,
-        reasoning_effort=reasoning_effort,
-    )
+def render_inkling_chat(
+    tokenizer,
+    messages: list[dict],
+    reasoning_effort: str = "low",
+    tools: list[dict] | None = None,
+) -> str:
+    """Render messages via Inkling-2-Mini chat_template.jinja with explicit reasoning_effort and optional tools."""
+    kwargs: dict = {
+        "tokenize": False,
+        "add_generation_prompt": False,
+        "reasoning_effort": reasoning_effort,
+    }
+    if tools:
+        kwargs["tools"] = tools
+    return tokenizer.apply_chat_template(messages, **kwargs)
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -127,6 +134,7 @@ def main() -> int:
                 tokenizer,
                 r["messages"],
                 reasoning_effort=r.get("reasoning_effort", "low"),
+                tools=r.get("tools"),
             )
             for r in rows
         ]
@@ -255,18 +263,22 @@ def main() -> int:
             examples = []
             for idx, r in enumerate(rows):
                 effort = r.get("reasoning_effort", "low")
-                prompt_text = tokenizer.apply_chat_template(
-                    r["prompt_messages"],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    reasoning_effort=effort,
-                )
-                no_gen_prefix = tokenizer.apply_chat_template(
-                    r["prompt_messages"],
-                    tokenize=False,
-                    add_generation_prompt=False,
-                    reasoning_effort=effort,
-                )
+                row_tools = r.get("tools")
+                prompt_kwargs: dict = {
+                    "tokenize": False,
+                    "add_generation_prompt": True,
+                    "reasoning_effort": effort,
+                }
+                prefix_kwargs: dict = {
+                    "tokenize": False,
+                    "add_generation_prompt": False,
+                    "reasoning_effort": effort,
+                }
+                if row_tools:
+                    prompt_kwargs["tools"] = row_tools
+                    prefix_kwargs["tools"] = row_tools
+                prompt_text = tokenizer.apply_chat_template(r["prompt_messages"], **prompt_kwargs)
+                no_gen_prefix = tokenizer.apply_chat_template(r["prompt_messages"], **prefix_kwargs)
 
                 def encode_completion(comp: dict) -> tuple[list[int], list[int]]:
                     msg = {
@@ -277,9 +289,7 @@ def main() -> int:
                         msg["reasoning_content"] = comp["reasoning_content"]
                     full_text = tokenizer.apply_chat_template(
                         r["prompt_messages"] + [msg],
-                        tokenize=False,
-                        add_generation_prompt=False,
-                        reasoning_effort=effort,
+                        **prefix_kwargs,
                     )
                     p_ids = base_tok.encode(prompt_text, add_special_tokens=False)
                     f_ids = base_tok.encode(full_text, add_special_tokens=False)

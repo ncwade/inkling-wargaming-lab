@@ -1941,6 +1941,296 @@ class CollectPlaythroughDataTests(unittest.TestCase):
             dpo_train = _read_jsonl(out_dir / "dpo_train.jsonl")
             self.assertEqual([r["pair_id"] for r in dpo_train], ["good-syn-1"])
 
+    def test_include_child_tasks_harvests_gold_only_with_prompt_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "playthrough-child"
+            run_dir.mkdir()
+            snap_pb = _make_snapshot_pb(
+                "child-sess",
+                "e1",
+                "own-side",
+                "hex-of-steel",
+                5,
+                1,
+                [
+                    {"id": "-100", "kind": "OWN_UNIT", "owner": "friendly", "label": "Panzer IV", "grid": (4, 4)},
+                    {"id": "c-1", "kind": "VISIBLE_CONTACT", "owner": "hostile", "label": "T-34", "grid": (5, 4)},
+                ],
+            )
+            _create_evidence_db(
+                run_dir / "evidence.sqlite",
+                snapshots=[("child-sess", "e1", "own-side", 5, snap_pb)],
+                tasks=[
+                    (
+                        "xo-1",
+                        "child-sess",
+                        "e1",
+                        "own-side",
+                        _make_task_pb(
+                            "xo-1",
+                            "child-sess",
+                            "e1",
+                            "own-side",
+                            role=12,
+                            revision=5,
+                            child_task_ids=["g3-gold", "g2-silver"],
+                            drafted_orders=[("ord-xo", "Attack T-34", 7)],
+                        ),
+                    ),
+                    (
+                        "g3-gold",
+                        "child-sess",
+                        "e1",
+                        "own-side",
+                        _make_task_pb(
+                            "g3-gold",
+                            "child-sess",
+                            "e1",
+                            "own-side",
+                            role=8,
+                            revision=5,
+                            parent_task_id="xo-1",
+                            drafted_orders=[("ord-g3", "Engage T-34", 7)],
+                        ),
+                    ),
+                    (
+                        "g2-silver",
+                        "child-sess",
+                        "e1",
+                        "own-side",
+                        _make_task_pb(
+                            "g2-silver",
+                            "child-sess",
+                            "e1",
+                            "own-side",
+                            role=7,
+                            revision=5,
+                            parent_task_id="xo-1",
+                            drafted_orders=[("ord-g2", "Recon sector", 1)],
+                        ),
+                    ),
+                ],
+                orders=[
+                    ("ord-xo", "child-sess", _make_order_pb("ord-xo", "xo-1", "Attack T-34", "Fire.", 7, "-100", "Panzer IV", "c-1")),
+                    ("ord-g3", "child-sess", _make_order_pb("ord-g3", "g3-gold", "Engage T-34", "Concentrate fire.", 7, "-100", "Panzer IV", "c-1")),
+                    ("ord-g2", "child-sess", _make_order_pb("ord-g2", "g2-silver", "Recon sector", "Monitor contacts.", 1, "", "", "")),
+                ],
+            )
+            mock_tool = root / "mock-dataset-tool"
+            mock_tool.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if sys.argv[1] == 'export-prompt':\n"
+                "    for line in sys.stdin:\n"
+                "        if not line.strip(): continue\n"
+                "        req = json.loads(line)\n"
+                "        print(json.dumps({'system_with_addon': 'SYS:' + req['role'], 'user': 'USR:' + req['role']}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_tool, os.stat(mock_tool).st_mode | stat.S_IEXEC)
+
+            out_dir = root / "corpus"
+            manifest = cpd.collect_and_write(
+                [run_dir],
+                out_dir=out_dir,
+                export_prompts=True,
+                dataset_tool=mock_tool,
+                include_child_tasks=True,
+            )
+            self.assertEqual(manifest["totals"]["unique_consultations"], 1)
+            self.assertEqual(manifest["totals"]["child_sft_candidates"], 1)
+            sft = _read_jsonl(out_dir / "sft_candidates.jsonl")
+            self.assertEqual(len(sft), 2)
+            child_rows = [r for r in sft if r["metadata"].get("is_child_task")]
+            self.assertEqual(len(child_rows), 1)
+            self.assertEqual(child_rows[0]["kind"], "child_g3_order")
+            self.assertEqual(child_rows[0]["messages"][0]["content"], "SYS:g3")
+
+    def test_trim_concise_json_validates_and_relabel_option_a2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "playthrough-trim"
+            run_dir.mkdir()
+            snap_pb = _make_snapshot_pb(
+                "trim-sess",
+                "e1",
+                "own-side",
+                "hex-of-steel",
+                3,
+                1,
+                [{"id": "-100", "kind": "OWN_UNIT", "owner": "friendly", "label": "Panzer IV", "grid": (2, 2)}],
+            )
+            long_body = (
+                "First concise tactical movement sentence for unit -100. "
+                + ("Extra verbose explanation sentence that repeats unit capabilities and weather disclaimers. " * 4)
+            )
+            _create_evidence_db(
+                run_dir / "evidence.sqlite",
+                snapshots=[("trim-sess", "e1", "own-side", 3, snap_pb)],
+                tasks=[
+                    (
+                        "xo-trim",
+                        "trim-sess",
+                        "e1",
+                        "own-side",
+                        _make_task_pb(
+                            "xo-trim",
+                            "trim-sess",
+                            "e1",
+                            "own-side",
+                            revision=3,
+                            drafted_orders=[("ord-1", "Advance Panzer IV toward sector objective quickly and carefully", 3)],
+                        ),
+                    )
+                ],
+                orders=[
+                    ("ord-1", "trim-sess", _make_order_pb("ord-1", "xo-trim", "Advance Panzer IV toward sector objective quickly and carefully", long_body, 3, "-100", "Panzer IV")),
+                ],
+            )
+            mock_tool = root / "mock-dataset-tool"
+            mock_tool.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "cmd = sys.argv[1]\n"
+                "for line in sys.stdin:\n"
+                "    if not line.strip(): continue\n"
+                "    req = json.loads(line)\n"
+                "    if cmd == 'export-prompt':\n"
+                "        print(json.dumps({'system_with_addon': 'SYS', 'user': 'USR', 'evidence': {'evidence_id': 'ev-trim-ses-3'}, 'task_meta': {'mode': 2, 'evidence_id': 'ev-trim-ses-3'}}))\n"
+                "    elif cmd == 'validate-completion':\n"
+                "        c = json.loads(req['response']['message']['content'])\n"
+                "        ok = 'evidence_ids' in c and 'draft_orders' in c and len(c['draft_orders'][0]['body']) <= 160\n"
+                "        print(json.dumps({'valid': ok}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_tool, os.stat(mock_tool).st_mode | stat.S_IEXEC)
+
+            out_dir = root / "corpus"
+            manifest = cpd.collect_and_write(
+                [run_dir],
+                out_dir=out_dir,
+                export_prompts=True,
+                dataset_tool=mock_tool,
+                trim_concise_json=True,
+                relabel_zero_thinking=True,
+            )
+            self.assertEqual(manifest["trim_concise_stats"]["trimmed_validated"], 1)
+            sft = _read_jsonl(out_dir / "sft_candidates.jsonl")
+            self.assertEqual(len(sft), 1)
+            self.assertEqual(sft[0]["reasoning_effort"], "none")
+            comp = json.loads(sft[0]["messages"][-1]["content"])
+            self.assertIn("evidence_ids", comp)
+            self.assertLessEqual(len(comp["draft_orders"][0]["body"]), 150)
+            self.assertTrue(sft[0]["metadata"]["validate_completion_passed"])
+
+    def test_fow_causal_destruction_dpo_pairs_generated_for_both_modes(self) -> None:
+        draft_traj = {
+            "record_id": "s1:t-draft",
+            "session_id": "s1",
+            "task_id": "t-draft",
+            "turn_or_cycle": 1,
+            "game": "hex_of_steel",
+            "mode": "DRAFT_ORDERS",
+            "quality_tier": "gold",
+            "execution_reward": 0.9,
+            "concrete_order_count": 1,
+            "directive_order_count": 0,
+            "thinking_effort": "low",
+            "run_dir": "/tmp/run",
+            "execution": {"apply_rate": 1.0, "commands_total": 1, "commands_applied": 1},
+            "safety": {"error_flag": False, "friendly_fire_flag": False},
+            "orders": [
+                {
+                    "title": "Assault Enemy Armor",
+                    "body": "Attack hostile tank.",
+                    "action_kind": "ATTACK_TARGET",
+                    "target_unit_id": "-100",
+                    "target_unit_label": "Matilda II",
+                    "target_observation_id": "contact-hostile-1",
+                }
+            ],
+        }
+        brief_traj = {
+            "record_id": "s1:t-brief",
+            "session_id": "s1",
+            "task_id": "t-brief",
+            "turn_or_cycle": 1,
+            "game": "sea_power",
+            "mode": "BRIEFING",
+            "quality_tier": "gold",
+            "execution_reward": 0.85,
+            "concrete_order_count": 0,
+            "directive_order_count": 0,
+            "thinking_effort": "low",
+            "run_dir": "/tmp/run",
+            "execution": {"apply_rate": 1.0, "commands_total": 0, "commands_applied": 0},
+            "safety": {"error_flag": False, "friendly_fire_flag": False},
+            "assessments": [
+                {
+                    "topic": "COVERAGE_LIMIT",
+                    "urgency": "INFORMATIONAL",
+                    "entityIds": ["own-116"],
+                    "text": "own-116 absent from incomplete capture; disappearance unconfirmed.",
+                    "uncertainty": "Sensor coverage incomplete.",
+                }
+            ],
+        }
+        prompts_map = {
+            "s1:t-draft": ([{"role": "system", "content": "sys"}, {"role": "user", "content": "own -100 target contact-hostile-1"}], "dataset_tool"),
+            "s1:t-brief": ([{"role": "system", "content": "sys"}, {"role": "user", "content": "own-116 incomplete capture"}], "dataset_tool"),
+        }
+        pairs = cpd.build_dpo_candidates([draft_traj, brief_traj], prompts_map, max_pairs_per_chosen=3)
+        causal_modes = {p["metadata"]["mode"] for p in pairs if p["reason"] == "synthetic:causal_destruction_claim"}
+        self.assertEqual(causal_modes, {"DRAFT_ORDERS", "BRIEFING"})
+        for pair in pairs:
+            ok_pair, why = cpd.validate_same_prompt_dpo_pair(pair)
+            self.assertTrue(ok_pair, why)
+            relabeled = cpd.relabel_zero_thinking_effort(pair)
+            self.assertEqual(relabeled["reasoning_effort"], "none")
+
+    def test_multiturn_tool_trajectory_hashing_and_train_qlora_render(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "train"))
+        from train_splits import _prompt_hash, extract_prompt_messages  # type: ignore
+        import train_qlora  # type: ignore
+
+        tools = [{"type": "function", "function": {"name": "get_entity_history", "parameters": {"type": "object"}}}]
+        msgs_a = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "check own-116"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "get_entity_history"}}]},
+            {"role": "tool", "content": "{\"present\": false, \"complete\": false}"},
+            {"role": "assistant", "content": "{\"assessments\": []}"},
+        ]
+        msgs_b = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "check own-116"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "get_entity_history"}}]},
+            {"role": "tool", "content": "{\"present\": false, \"complete\": true, \"event\": \"destroyed\"}"},
+            {"role": "assistant", "content": "{\"assessments\": []}"},
+        ]
+        pref_a = extract_prompt_messages(msgs_a)
+        pref_b = extract_prompt_messages(msgs_b)
+        self.assertEqual(len(pref_a), 4)
+        self.assertNotEqual(_prompt_hash(pref_a, tools=tools), _prompt_hash(pref_b, tools=tools))
+        self.assertNotEqual(_prompt_hash(pref_a, tools=tools), _prompt_hash(pref_a, tools=None))
+
+        calls = []
+
+        class _MockTok:
+            def apply_chat_template(self, messages, **kwargs):
+                calls.append((messages, kwargs))
+                return "RENDERED"
+
+        tok = _MockTok()
+        train_qlora.render_inkling_chat(tok, msgs_a, reasoning_effort="none", tools=tools)
+        train_qlora.render_inkling_chat(tok, msgs_a[:2], reasoning_effort="low", tools=None)
+        self.assertEqual(calls[0][1]["tools"], tools)
+        self.assertEqual(calls[0][1]["reasoning_effort"], "none")
+        self.assertNotIn("tools", calls[1][1])
+        self.assertEqual(calls[1][1]["reasoning_effort"], "low")
+
 
 if __name__ == "__main__":
     unittest.main()

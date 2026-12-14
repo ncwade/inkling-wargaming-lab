@@ -31,8 +31,16 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _prompt_hash(prompt_messages: list[dict[str, str]]) -> str:
-    blob = json.dumps(prompt_messages, sort_keys=True, ensure_ascii=False)
+def extract_prompt_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return all prefix messages up to the final assistant turn (supports single & multi-turn tool trajectories)."""
+    if len(messages) >= 2 and messages[-1].get("role") == "assistant":
+        return list(messages[:-1])
+    return list(messages[:2])
+
+
+def _prompt_hash(prompt_messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> str:
+    payload: Any = {"messages": prompt_messages, "tools": tools} if tools else prompt_messages
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
 
 
@@ -195,6 +203,7 @@ def build_and_write_train_splits(
     seed: int = 3407,
     max_dpo_pairs_per_chosen: int = 2,
     schema_version: str = "1.0",
+    relabel_zero_thinking: bool = False,
 ) -> dict[str, Any]:
     """Build deterministic QLoRA-ready SFT and DPO train/val splits and write them to `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -278,7 +287,9 @@ def build_and_write_train_splits(
         else:
             split_priority = "directive_only"
 
-        p_hash = _prompt_hash(msgs[:2])
+        p_msgs_prefix = extract_prompt_messages(msgs)
+        row_tools = cand.get("tools") or None
+        p_hash = _prompt_hash(p_msgs_prefix, tools=row_tools)
         enriched_md = {
             **md,
             "game": game,
@@ -294,22 +305,23 @@ def build_and_write_train_splits(
             "split_priority": split_priority,
             "prompt_hash": p_hash,
         }
-        eligible_sft.append(
-            {
-                "candidate_id": rid,
-                "content_hash": str(cand.get("content_hash") or hashlib.sha256(json.dumps(msgs, sort_keys=True).encode("utf-8")).hexdigest()[:24]),
-                "reasoning_effort": str(cand.get("reasoning_effort") or "low"),
-                "scenario": str(cand.get("scenario") or f"{game}:{sid[:12]}"),
-                "kind": str(cand.get("kind") or f"{role.lower()}_{mode.lower()}"),
-                "quality_tier": tier,
-                "execution_reward": reward,
-                "has_concrete_orders": has_concrete,
-                "concrete_order_actions": concrete_actions,
-                "split_priority": split_priority,
-                "messages": msgs,
-                "metadata": enriched_md,
-            }
-        )
+        sft_entry: dict[str, Any] = {
+            "candidate_id": rid,
+            "content_hash": str(cand.get("content_hash") or hashlib.sha256(json.dumps(msgs, sort_keys=True).encode("utf-8")).hexdigest()[:24]),
+            "reasoning_effort": str(cand.get("reasoning_effort") or "low"),
+            "scenario": str(cand.get("scenario") or f"{game}:{sid[:12]}"),
+            "kind": str(cand.get("kind") or f"{role.lower()}_{mode.lower()}"),
+            "quality_tier": tier,
+            "execution_reward": reward,
+            "has_concrete_orders": has_concrete,
+            "concrete_order_actions": concrete_actions,
+            "split_priority": split_priority,
+            "messages": msgs,
+            "metadata": enriched_md,
+        }
+        if row_tools:
+            sft_entry["tools"] = row_tools
+        eligible_sft.append(sft_entry)
 
     # Count trajectories excluded from training pool for hygiene audit
     for t in trajectories:
@@ -386,7 +398,7 @@ def build_and_write_train_splits(
         for t in clean_trajs:
             rid = t["record_id"]
             p_msgs = prompts_by_record.get(rid, (None, ""))[0]
-            ph = _prompt_hash(p_msgs) if p_msgs else ""
+            ph = _prompt_hash(p_msgs, tools=t.get("tools") or None) if p_msgs else ""
             if ph and ph in val_prompt_hashes_fallback:
                 val_trajs.append(t)
             else:
@@ -397,7 +409,7 @@ def build_and_write_train_splits(
     for row in eligible_sft:
         rid = row["candidate_id"]
         if rid not in eff_prompts:
-            eff_prompts[rid] = (row["messages"][:2], str(row["metadata"].get("prompt_source") or "reconstructed"))
+            eff_prompts[rid] = (extract_prompt_messages(row["messages"]), str(row["metadata"].get("prompt_source") or "reconstructed"))
 
     dpo_train_raw = dpo_builder(train_trajs, eff_prompts, max_pairs_per_chosen=max_dpo_pairs_per_chosen)
     dpo_val_raw = dpo_builder(val_trajs, eff_prompts, max_pairs_per_chosen=max_dpo_pairs_per_chosen)
@@ -447,7 +459,7 @@ def build_and_write_train_splits(
                 str(ak) for ak, cnt in ak_counts.items() if str(ak) in preferred_concrete_actions and int(cnt or 0) > 0
             )
             has_concrete = bool(concrete_actions)
-            ph = _prompt_hash(p_msgs)
+            ph = _prompt_hash(p_msgs, tools=p.get("tools") or None)
             enriched = dict(p)
             enriched["has_concrete_orders"] = has_concrete
             enriched["concrete_order_actions"] = concrete_actions
@@ -462,6 +474,13 @@ def build_and_write_train_splits(
 
     dpo_train = _filter_and_tag_dpo(dpo_train_raw)
     dpo_val = _filter_and_tag_dpo(dpo_val_raw)
+    if relabel_zero_thinking:
+        for pair_list in (dpo_train, dpo_val):
+            for pair in pair_list:
+                ch_rc = bool(str((pair.get("chosen") or {}).get("reasoning_content") or "").strip())
+                rej_rc = bool(str((pair.get("rejected") or {}).get("reasoning_content") or "").strip())
+                if not ch_rc and not rej_rc:
+                    pair["reasoning_effort"] = "none"
 
     # Enforce strict ZERO prompt-hash leakage between train and val (across both SFT and DPO)
     train_prompt_hashes = (

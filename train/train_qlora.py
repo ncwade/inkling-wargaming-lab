@@ -32,6 +32,71 @@ def render_inkling_chat(
     return tokenizer.apply_chat_template(messages, **kwargs)
 
 
+def mask_inkling_assistant_labels(
+    input_ids: list[int],
+    model_start_id: int,
+    model_end_id: int,
+    pad_id: int | None = None,
+) -> list[int]:
+    """Mask every non-assistant span (system, user, tool_declare, and <|message_tool|>) to -100.
+
+    Matches Inkling-2's `chat_template.jinja`, where each assistant turn starts at
+    `<|message_model|>` and finishes at `<|content_model_end_sampling|>`. The opening
+    `<|message_model|>` token itself stays masked to match Unsloth response-only masking,
+    while every generated token through `<|content_model_end_sampling|>` inclusive is kept.
+    """
+    labels = [-100] * len(input_ids)
+    in_assistant = False
+    for idx, tok in enumerate(input_ids):
+        if pad_id is not None and tok == pad_id:
+            in_assistant = False
+            continue
+        if not in_assistant:
+            if tok == model_start_id:
+                in_assistant = True
+            continue
+        labels[idx] = tok
+        if tok == model_end_id:
+            in_assistant = False
+    return labels
+
+
+def build_dpo_assistant_message(comp: dict) -> dict:
+    """Construct an assistant completion message supporting optional reasoning_content and tool_calls."""
+    msg: dict = {
+        "role": "assistant",
+        "content": comp.get("content") or "",
+    }
+    if comp.get("reasoning_content"):
+        msg["reasoning_content"] = comp["reasoning_content"]
+    if comp.get("tool_calls"):
+        msg["tool_calls"] = comp["tool_calls"]
+    return msg
+
+
+def collate_tokenized_sft_batch(
+    features: list[dict],
+    pad_token_id: int,
+) -> dict:
+    """Pad variable-length pre-masked SFT examples with -100 on label padding."""
+    import torch
+
+    max_len = max(len(f["input_ids"]) for f in features)
+    input_ids_batch = []
+    attn_batch = []
+    labels_batch = []
+    for f in features:
+        pad_n = max_len - len(f["input_ids"])
+        input_ids_batch.append(list(f["input_ids"]) + [pad_token_id] * pad_n)
+        attn_batch.append(list(f["attention_mask"]) + [0] * pad_n)
+        labels_batch.append(list(f["labels"]) + [-100] * pad_n)
+    return {
+        "input_ids": torch.tensor(input_ids_batch, dtype=torch.long),
+        "attention_mask": torch.tensor(attn_batch, dtype=torch.long),
+        "labels": torch.tensor(labels_batch, dtype=torch.long),
+    }
+
+
 def load_jsonl(path: Path) -> list[dict]:
     rows = []
     with path.open("r", encoding="utf-8") as f:
@@ -90,8 +155,12 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
 
-    if args.stage == "dpo" and (args.dpo_resume_adapter is not None or args.sft_adapter is not None):
-        load_adapter = args.dpo_resume_adapter if args.dpo_resume_adapter is not None else args.sft_adapter
+    load_adapter = (
+        args.dpo_resume_adapter
+        if (args.stage == "dpo" and args.dpo_resume_adapter is not None)
+        else args.sft_adapter
+    )
+    if load_adapter is not None:
         if not load_adapter.is_dir():
             raise FileNotFoundError(f"Adapter directory not found: {load_adapter}")
         model, tokenizer = FastLanguageModel.from_pretrained(
@@ -101,6 +170,20 @@ def main() -> int:
             load_in_4bit=True,
         )
         FastLanguageModel.for_training(model, use_gradient_checkpointing="unsloth")
+        if args.stage in ("smoke", "sft", "all"):
+            trainable_lora_params = 0
+            for name, param in model.named_parameters():
+                is_lora = "lora_" in name and ".ref." not in name
+                param.requires_grad_(is_lora)
+                if is_lora:
+                    trainable_lora_params += param.numel()
+            assert trainable_lora_params > 0, (
+                f"Expected > 0 trainable LoRA parameters when warm-starting from {load_adapter}"
+            )
+            print(
+                f"Warm-starting SFT from {load_adapter}: trainable_lora_params={trainable_lora_params}",
+                flush=True,
+            )
     else:
         model, tokenizer = FastLanguageModel.from_pretrained(
             model_name=args.model,
@@ -128,23 +211,62 @@ def main() -> int:
             max_seq_length=args.max_seq_len,
         )
 
-    def prep_sft(rows: list[dict]) -> Dataset:
-        texts = [
-            render_inkling_chat(
+    def prep_sft(rows: list[dict], *, mask_tools: bool) -> Dataset:
+        if not mask_tools:
+            texts = [
+                render_inkling_chat(
+                    tokenizer,
+                    r["messages"],
+                    reasoning_effort=r.get("reasoning_effort", "low"),
+                    tools=r.get("tools"),
+                )
+                for r in rows
+            ]
+            return Dataset.from_dict({"text": texts})
+
+        base_tok = getattr(tokenizer, "tokenizer", tokenizer)
+        start_id = base_tok.convert_tokens_to_ids("<|message_model|>")
+        end_id = base_tok.convert_tokens_to_ids("<|content_model_end_sampling|>")
+        if start_id is None or start_id < 0 or end_id is None or end_id < 0:
+            raise RuntimeError("Missing <|message_model|> or <|content_model_end_sampling|> special tokens")
+        pad_id = getattr(base_tok, "pad_token_id", None)
+        all_ids: list[list[int]] = []
+        all_attn: list[list[int]] = []
+        all_labels: list[list[int]] = []
+        for idx, r in enumerate(rows):
+            rendered = render_inkling_chat(
                 tokenizer,
                 r["messages"],
                 reasoning_effort=r.get("reasoning_effort", "low"),
                 tools=r.get("tools"),
             )
-            for r in rows
-        ]
-        return Dataset.from_dict({"text": texts})
+            ids = base_tok.encode(rendered, add_special_tokens=False)
+            if len(ids) > args.max_seq_len:
+                ids = ids[: args.max_seq_len]
+            labels = mask_inkling_assistant_labels(ids, start_id, end_id, pad_id=pad_id)
+            assert any(tok_lbl != -100 for tok_lbl in labels), (
+                f"SFT row {idx} has zero unmasked assistant tokens after masking"
+            )
+            all_ids.append(ids)
+            all_attn.append([1] * len(ids))
+            all_labels.append(labels)
+        return Dataset.from_dict(
+            {
+                "input_ids": all_ids,
+                "attention_mask": all_attn,
+                "labels": all_labels,
+            }
+        )
 
     if args.stage in ("smoke", "sft", "all"):
         sft_rows = load_jsonl(args.data_dir / "sft_train.jsonl")
         sft_val_rows = load_jsonl(args.data_dir / "sft_val.jsonl")
-        train_ds = prep_sft(sft_rows[:16] if args.stage == "smoke" else sft_rows)
-        val_ds = prep_sft(sft_val_rows[:8] if args.stage == "smoke" else sft_val_rows)
+        has_tool_turns = any(
+            bool(r.get("tools")) or any(m.get("role") == "tool" for m in r.get("messages", []))
+            for r in sft_rows + sft_val_rows
+        )
+        train_ds = prep_sft(sft_rows[:16] if args.stage == "smoke" else sft_rows, mask_tools=has_tool_turns)
+        val_ds = prep_sft(sft_val_rows[:8] if args.stage == "smoke" else sft_val_rows, mask_tools=has_tool_turns)
         sft_out = args.output_dir / ("smoke" if args.stage == "smoke" else "sft")
         cfg = SFTConfig(
             output_dir=str(sft_out),
@@ -166,22 +288,36 @@ def main() -> int:
             save_total_limit=3,
             eval_strategy="epoch" if args.stage != "smoke" else "no",
             dataset_text_field="text",
+            dataset_kwargs={"skip_prepare_dataset": True} if has_tool_turns else None,
+            remove_unused_columns=False if has_tool_turns else True,
             max_length=args.max_seq_len,
             packing=False,
             report_to="none",
         )
-        trainer = SFTTrainer(
-            model=model,
-            processing_class=tokenizer,
-            train_dataset=train_ds,
-            eval_dataset=val_ds,
-            args=cfg,
-        )
-        trainer = train_on_responses_only(
-            trainer,
-            instruction_part="<|message_user|><|content_text|>",
-            response_part="<|message_model|>",
-        )
+        if has_tool_turns:
+            base_tok = getattr(tokenizer, "tokenizer", tokenizer)
+            pad_tok_id = base_tok.pad_token_id if base_tok.pad_token_id is not None else 0
+            trainer = SFTTrainer(
+                model=model,
+                processing_class=tokenizer,
+                train_dataset=train_ds,
+                eval_dataset=val_ds,
+                data_collator=lambda feats: collate_tokenized_sft_batch(feats, pad_tok_id),
+                args=cfg,
+            )
+        else:
+            trainer = SFTTrainer(
+                model=model,
+                processing_class=tokenizer,
+                train_dataset=train_ds,
+                eval_dataset=val_ds,
+                args=cfg,
+            )
+            trainer = train_on_responses_only(
+                trainer,
+                instruction_part="<|message_user|><|content_text|>",
+                response_part="<|message_model|>",
+            )
         stats = trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
         print(
             f"SFT ({args.stage}) complete in {time.monotonic() - t0:.1f}s: "
@@ -281,12 +417,7 @@ def main() -> int:
                 no_gen_prefix = tokenizer.apply_chat_template(r["prompt_messages"], **prefix_kwargs)
 
                 def encode_completion(comp: dict) -> tuple[list[int], list[int]]:
-                    msg = {
-                        "role": "assistant",
-                        "content": comp.get("content") or "",
-                    }
-                    if comp.get("reasoning_content"):
-                        msg["reasoning_content"] = comp["reasoning_content"]
+                    msg = build_dpo_assistant_message(comp)
                     full_text = tokenizer.apply_chat_template(
                         r["prompt_messages"] + [msg],
                         **prefix_kwargs,

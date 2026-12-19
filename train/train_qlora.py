@@ -12,7 +12,8 @@ import random
 import time
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True,garbage_collection_threshold:0.8")
+os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True,garbage_collection_threshold:0.8")
 
 
 def render_inkling_chat(
@@ -143,9 +144,28 @@ def main() -> int:
     import unsloth  # noqa: F401 - must be imported before torch/trl/transformers/peft
     import torch
     from datasets import Dataset
+    from transformers import TrainerCallback
     from unsloth import FastLanguageModel
     from unsloth.chat_templates import train_on_responses_only
     from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
+
+    class RocmFragmentationGuardCallback(TrainerCallback):
+        """Release cached ROCm segments when reserved-minus-allocated exceeds 1.5 GiB."""
+
+        _THRESHOLD_BYTES = int(1.5 * (1024 ** 3))
+
+        def _maybe_empty_cache(self) -> None:
+            if not torch.cuda.is_available():
+                return
+            unallocated = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            if unallocated > self._THRESHOLD_BYTES:
+                torch.cuda.empty_cache()
+
+        def on_substep_end(self, args, state, control, **kwargs):
+            self._maybe_empty_cache()
+
+        def on_step_end(self, args, state, control, **kwargs):
+            self._maybe_empty_cache()
 
     print(
         f"PyTorch={torch.__version__} CUDA/ROCm={torch.cuda.is_available()} "
@@ -292,6 +312,7 @@ def main() -> int:
             remove_unused_columns=False if has_tool_turns else True,
             max_length=args.max_seq_len,
             packing=False,
+            torch_empty_cache_steps=1,
             report_to="none",
         )
         if has_tool_turns:
@@ -303,6 +324,7 @@ def main() -> int:
                 train_dataset=train_ds,
                 eval_dataset=val_ds,
                 data_collator=lambda feats: collate_tokenized_sft_batch(feats, pad_tok_id),
+                callbacks=[RocmFragmentationGuardCallback()],
                 args=cfg,
             )
         else:
@@ -311,6 +333,7 @@ def main() -> int:
                 processing_class=tokenizer,
                 train_dataset=train_ds,
                 eval_dataset=val_ds,
+                callbacks=[RocmFragmentationGuardCallback()],
                 args=cfg,
             )
             trainer = train_on_responses_only(
